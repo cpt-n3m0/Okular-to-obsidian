@@ -118,7 +118,7 @@ ln -sf "$PWD/okular-highlights.service" ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now okular-highlights
 ```
 
-Plus: `pymupdf` and `inotify-tools` system-wide, Claude Code logged in, and the pix2text venv (`uv venv -p 3.12 ~/.local/share/okular-highlights/venv`, then `uv pip install pix2text==1.1.7 rapidocr==3.9.0`).
+Plus: `pymupdf` and `inotify-tools` system-wide, Claude Code logged in, and the pix2text venv (`uv venv -p 3.12 ~/.local/share/okular-highlights/venv`, then `uv pip install -p ~/.local/share/okular-highlights/venv pix2text==1.1.7 rapidocr==3.9.0`).
 
 | Path | What |
 |---|---|
