@@ -106,13 +106,27 @@ systemctl --user restart okular-highlights     # after editing the script
 
 Source lives in `~/Projects/okular-annotation/`; the installed paths are symlinks to it, so edit here (then restart the service).
 
+To install on a fresh machine (paths assume user `cpt-n3m0` and the vault at `~/Enoch`):
+
+```sh
+cd ~/Projects/okular-annotation
+ln -sf "$PWD/okular-highlights" "$PWD/okular-url" ~/.local/bin/
+mkdir -p ~/.local/share/okular-highlights && ln -sf "$PWD/latex_ocr.py" ~/.local/share/okular-highlights/
+ln -sf "$PWD/okular-url.desktop" ~/.local/share/applications/
+xdg-mime default okular-url.desktop x-scheme-handler/okular
+ln -sf "$PWD/okular-highlights.service" ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now okular-highlights
+```
+
+Plus: `pymupdf` and `inotify-tools` system-wide, Claude Code logged in, and the pix2text venv (`uv venv -p 3.12 ~/.local/share/okular-highlights/venv`, then `uv pip install pix2text==1.1.7 rapidocr==3.9.0`).
+
 | Path | What |
 |---|---|
 | `okular-highlights` (← `~/.local/bin/okular-highlights`) | Extractor and watcher (system Python + PyMuPDF) |
 | `okular-url` (← `~/.local/bin/okular-url`) | `okular://` link handler |
 | `latex_ocr.py` (← `~/.local/share/okular-highlights/latex_ocr.py`) | pix2text helper (paths in, JSON out) |
-| `~/.local/share/applications/okular-url.desktop` | Registers that handler |
-| `~/.config/systemd/user/okular-highlights.service` | Watcher service (enabled, `Restart=on-failure`) |
+| `okular-url.desktop` (← `~/.local/share/applications/okular-url.desktop`) | Registers that handler |
+| `okular-highlights.service` (← `~/.config/systemd/user/okular-highlights.service`) | Watcher service (enabled, `Restart=on-failure`); run `systemctl --user daemon-reload` after editing |
 | `~/.local/share/okular-highlights/venv/` | uv venv for pix2text (Python 3.12) |
 | `~/.cache/okular-highlights/` | `latex.json` cache, plus `tmp/` and `claude/` scratch dirs (emptied after each run) |
 | `~/Enoch/Annotations/Okular/` | Generated notes and `_images/` |

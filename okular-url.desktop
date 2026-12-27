@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Okular page link
+Comment=Open okular:// links at a given page
+Exec=/home/cpt-n3m0/.local/bin/okular-url %u
+MimeType=x-scheme-handler/okular;
+NoDisplay=true
+Terminal=false

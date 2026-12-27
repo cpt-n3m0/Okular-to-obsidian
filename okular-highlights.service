@@ -1,0 +1,10 @@
+[Unit]
+Description=Extract Okular PDF highlights into Obsidian notes
+
+[Service]
+ExecStart=/home/cpt-n3m0/.local/bin/okular-highlights watch
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
