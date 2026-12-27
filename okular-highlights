@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Extract highlights and rectangle areas saved into PDFs (e.g. by Okular) into Markdown notes.
+
+Usage:
+  okular-highlights extract PDF...   update notes for the given PDFs
+  okular-highlights scan             update notes for every PDF in the library
+  okular-highlights watch            watch the library with inotifywait and
+                                     update a PDF's note whenever it is saved
+"""
+import colorsys
+import hashlib
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+import warnings
+from pathlib import Path
+from urllib.parse import quote
+
+import pymupdf
+
+warnings.filterwarnings("ignore", message="Annot.rect")
+
+LIBRARY = Path.home() / "Enoch" / "Library"
+VAULT = Path.home() / "Enoch"
+NOTES = VAULT / "Annotations" / "Okular"
+IMAGES = NOTES / "_images"
+IMAGE_DPI = 200
+BEGIN = "<!-- okular-highlights:begin (generated, edits here are overwritten) -->"
+END = "<!-- okular-highlights:end -->"
+DEBOUNCE = 2.0  # seconds of quiet after the last write before extracting
+
+# Highlights in these colours are read as images by pix2text and written as
+# Markdown with LaTeX math; rectangles in these colours go to Claude (below). Okular's quick tool 2 is green.
+MATH_COLOURS = {"green"}
+MATH_DPI = 300
+OCR_DIR = Path.home() / ".local" / "share" / "okular-highlights"
+OCR_PYTHON = OCR_DIR / "venv" / "bin" / "python"
+OCR_SCRIPT = OCR_DIR / "latex_ocr.py"
+OCR_TIMEOUT = 900  # the first run downloads models
+# Green rectangles (areas, e.g. equations embedded as images) are transcribed
+# by Claude Code in headless mode, using the existing Claude login.
+CLAUDE_BIN = "/usr/bin/claude"
+CLAUDE_MODEL = "claude-opus-5-5"
+CLAUDE_TIMEOUT = 300
+CLAUDE_PARALLEL = 3
+CLAUDE_PROMPT = (
+    "Read the image file ./{name}. It is a region cut from a page of a book. "
+    "Transcribe all text in it as Markdown. Use $...$ for inline math and $$...$$ "
+    "(on their own lines) for display math, in LaTeX. Keep the original wording; "
+    "fix only artefacts from cropping (e.g. a word cut at the edge). If the region "
+    "is a figure or diagram, transcribe any labels and add a one-line description "
+    "in italics. Output only the transcription, no commentary."
+)
+CACHE_DIR = Path.home() / ".cache" / "okular-highlights"
+LATEX_CACHE = CACHE_DIR / "latex.json"
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def page_link(pdf: Path, page_no: int) -> str:
+    return f"okular:///{quote(pdf.name)}?page={page_no}"
+
+
+def words_in_quads(words, quads):
+    """Words whose box lies mostly inside one of the highlight's quads."""
+    picked = []
+    for q in quads:
+        r = q.rect
+        for w in words:
+            wr = pymupdf.Rect(w[:4])
+            if wr.is_empty:
+                continue
+            inter = wr & r
+            if not inter.is_empty and inter.get_area() / wr.get_area() > 0.5:
+                picked.append(w)
+    # dedupe and keep reading order (block, line, word)
+    seen, out = set(), []
+    for w in sorted(picked, key=lambda w: (w[5], w[6], w[7])):
+        k = (w[5], w[6], w[7])
+        if k not in seen:
+            seen.add(k)
+            out.append(w)
+    return out
+
+
+def join_words(words) -> str:
+    text, prev_line = "", None
+    for w in words:
+        line = (w[5], w[6])
+        token = w[4]
+        if not text:
+            text = token
+        elif line != prev_line and text.endswith("-") and token[:1].islower():
+            text = text[:-1] + token  # undo end-of-line hyphenation
+        else:
+            text += " " + token
+        prev_line = line
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def highlight_quads(annot):
+    v = annot.vertices or []
+    if len(v) >= 4:
+        return [pymupdf.Quad(v[i:i + 4]) for i in range(0, len(v) - 3, 4)]
+    return [annot.rect.quad]
+
+
+def short_hash(*parts) -> str:
+    return hashlib.sha1("|".join(map(str, parts)).encode()).hexdigest()[:8]
+
+
+def colour_name(rgb) -> str:
+    if not rgb or len(rgb) < 3:
+        return ""
+    h, l, sat = colorsys.rgb_to_hls(*rgb[:3])
+    if sat < 0.25 or l < 0.1 or l > 0.95:
+        return "grey"
+    deg = h * 360
+    for name, upto in (("red", 15), ("orange", 45), ("yellow", 70), ("green", 170),
+                       ("blue", 260), ("purple", 300), ("pink", 345), ("red", 361)):
+        if deg < upto:
+            return name
+    return ""
+
+
+def render_masked(page, quads, out: Path):
+    """Render only the highlighted parts of the page (rest painted white)."""
+    union = pymupdf.Rect()
+    for q in quads:
+        union |= q.rect
+    union = (union + (-2, -2, 2, 2)) & page.rect
+    zoom = pymupdf.Matrix(MATH_DPI / 72, MATH_DPI / 72)
+    pix = page.get_pixmap(clip=union, matrix=zoom, annots=False)
+    if len(quads) > 1:
+        canvas = pymupdf.Pixmap(pix.colorspace, pix.irect, False)
+        canvas.set_rect(canvas.irect, (255,) * pix.n)
+        for q in quads:
+            canvas.copy(pix, ((q.rect + (-1, -1, 1, 1)) * zoom).irect & pix.irect)
+        pix = canvas
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pix.save(out, output="png")
+
+
+def load_cache() -> dict:
+    try:
+        return json.loads(LATEX_CACHE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def claude_transcribe(img: Path) -> str:
+    """Transcribe one image with a headless Claude Code session."""
+    work = CACHE_DIR / "claude"
+    work.mkdir(parents=True, exist_ok=True)
+    local = work / img.name
+    local.write_bytes(img.read_bytes())
+    try:
+        r = subprocess.run(
+            [CLAUDE_BIN, "-p", CLAUDE_PROMPT.format(name=img.name),
+             "--model", CLAUDE_MODEL, "--tools", "Read", "--allowedTools", "Read",
+             "--strict-mcp-config", "--no-session-persistence", "--output-format", "json"],
+            cwd=work, capture_output=True, text=True, timeout=CLAUDE_TIMEOUT,
+            stdin=subprocess.DEVNULL)
+        d = json.loads(r.stdout or "{}")
+        if r.returncode or d.get("is_error") or not d.get("result"):
+            log(f"claude failed on {img.name}: {(d.get('result') or r.stderr).strip()[-300:]}")
+            return ""
+        return d["result"].strip()
+    except (subprocess.TimeoutExpired, ValueError, OSError) as e:
+        log(f"claude failed on {img.name}: {e}")
+        return ""
+    finally:
+        local.unlink(missing_ok=True)
+
+
+def save_cache(cache: dict):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = LATEX_CACHE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cache, indent=1, ensure_ascii=False))
+    os.replace(tmp, LATEX_CACHE)
+
+
+def latex_for(items):
+    """Fill item["latex"] for math items; transcribe uncached ones."""
+    todo = [it for it in items if it.get("math_key")]
+    if not todo:
+        return
+    cache = load_cache()
+    missing = [it for it in todo if it["math_key"] not in cache and it.get("math_img")]
+    by_claude = [it for it in missing if it.get("engine") == "claude"]
+    missing = [it for it in missing if it.get("engine") != "claude"]
+    if by_claude:
+        from concurrent.futures import ThreadPoolExecutor
+        log(f"transcribing {len(by_claude)} area(s) with Claude")
+        with ThreadPoolExecutor(CLAUDE_PARALLEL) as pool:
+            for it, md in zip(by_claude, pool.map(claude_transcribe,
+                                                  [it["math_img"] for it in by_claude])):
+                if md:
+                    cache[it["math_key"]] = md
+        save_cache(cache)
+    if missing and OCR_PYTHON.exists():
+        log(f"reading {len(missing)} math annotation(s) with pix2text")
+        try:
+            r = subprocess.run([str(OCR_PYTHON), "-I", str(OCR_SCRIPT)]
+                               + [str(it["math_img"]) for it in missing],
+                               capture_output=True, text=True, timeout=OCR_TIMEOUT)
+            results = json.loads(r.stdout or "{}")
+            if r.returncode:
+                log(f"pix2text exited {r.returncode}: {r.stderr.strip()[-500:]}")
+        except (subprocess.TimeoutExpired, ValueError) as e:
+            log(f"pix2text failed: {e}")
+            results = {}
+        for it in missing:
+            md = results.get(str(it["math_img"]))
+            if md:
+                cache[it["math_key"]] = md
+        save_cache(cache)
+    for it in todo:
+        it["latex"] = cache.get(it["math_key"], "")
+        tmp_img = it.get("math_img")
+        if tmp_img and tmp_img.parent == CACHE_DIR / "tmp":
+            tmp_img.unlink(missing_ok=True)
+
+
+def extract(pdf: Path, img_dir: Path):
+    """Return highlight and rectangle items; render rectangle areas to PNGs."""
+    items = []
+    latex_cache = load_cache()
+    with pymupdf.open(pdf) as doc:
+        for page in doc:
+            words = None
+            label = page.get_label() or ""
+            for annot in page.annots(types=[pymupdf.PDF_ANNOT_HIGHLIGHT, pymupdf.PDF_ANNOT_SQUARE]):
+                info = annot.info
+                rect = annot.rect
+                item = {
+                    "page": page.number + 1,
+                    "label": label if label and label != str(page.number + 1) else "",
+                    "y": rect.y0,
+                    "x": rect.x0,
+                    "note": (info.get("content") or "").strip(),
+                }
+                key = info.get("id") or f"{page.number}:{tuple(round(c, 1) for c in rect)}"
+                is_math = colour_name(annot.colors.get("stroke")) in MATH_COLOURS
+                if annot.type[0] == pymupdf.PDF_ANNOT_HIGHLIGHT:
+                    if words is None:
+                        words = page.get_text("words")
+                    quads = highlight_quads(annot)
+                    item["kind"] = "highlight"
+                    item["text"] = join_words(words_in_quads(words, quads))
+                    item["ref"] = "hl-" + short_hash(pdf.name, key)
+                    if is_math:
+                        geom = tuple(round(c, 1) for q in quads for c in q.rect)
+                        item["math_key"] = hashlib.sha1(f"{pdf.name}|{key}|{geom}".encode()).hexdigest()
+                        if item["math_key"] not in latex_cache:
+                            item["math_img"] = CACHE_DIR / "tmp" / f"{item['math_key']}.png"
+                            render_masked(page, quads, item["math_img"])
+                else:
+                    # include the rectangle's geometry so a resized box gets a new image
+                    h = short_hash(pdf.name, key, tuple(round(c, 1) for c in rect))
+                    item["kind"] = "area"
+                    item["ref"] = "area-" + h
+                    if is_math:
+                        # green: keep only Claude's transcription, render to a temp file
+                        item["image"] = None
+                        item["engine"] = "claude"
+                        item["math_key"] = "claude:" + hashlib.sha1(f"{pdf.name}|{key}|{h}".encode()).hexdigest()
+                        if item["math_key"] not in latex_cache:
+                            tmp_img = CACHE_DIR / "tmp" / f"{h}.png"
+                            tmp_img.parent.mkdir(parents=True, exist_ok=True)
+                            page.get_pixmap(clip=rect & page.rect, dpi=IMAGE_DPI,
+                                            annots=False).save(tmp_img, output="png")
+                            item["math_img"] = tmp_img
+                    else:
+                        img = img_dir / f"p{page.number + 1}-{h}.png"
+                        if not img.exists():
+                            img_dir.mkdir(parents=True, exist_ok=True)
+                            pix = page.get_pixmap(clip=rect & page.rect, dpi=IMAGE_DPI, annots=False)
+                            tmp = img.with_suffix(".png.tmp")
+                            pix.save(tmp, output="png")
+                            os.replace(tmp, img)
+                        item["image"] = img
+                items.append(item)
+    items.sort(key=lambda i: (i["page"], i["y"], i["x"]))
+    latex_for(items)
+    return items
+
+
+def _norm(s):
+    return re.sub(r"[\W_]+", "", s).lower()
+
+
+def is_echo(note, text):
+    """Okular sometimes stores the highlighted text as the comment."""
+    n, t = _norm(note), _norm(text)
+    return bool(n) and bool(t) and (n == t or (len(n) > 20 and (n in t or t in n)))
+
+
+def render_block(pdf: Path, items) -> str:
+    lines = [BEGIN, f"## Annotations ({len(items)})", ""]
+    for it in items:
+        where = f"page {it['page']}" + (f" (p. {it['label']})" if it["label"] else "")
+        link = f"[{where}]({page_link(pdf, it['page'])})"
+        if it["kind"] == "area" and not it["image"]:  # green: transcription only
+            lines += [it.get("latex") or "*(transcription pending, retried on next save)*",
+                      "", f"{link} ^{it['ref']}"]
+        elif it["kind"] == "area":
+            rel = it["image"].relative_to(VAULT)
+            lines.append(f"![[{rel}]]")
+            if it.get("latex"):
+                lines += ["", it["latex"], ""]
+            lines.append(f"{link} ^{it['ref']}")
+        else:
+            text = it.get("latex") or it["text"] or "*(no text found under highlight)*"
+            if "$$" in text:  # display math: keep it on its own lines
+                lines += [text, "", f"{link} ^{it['ref']}"]
+            else:
+                lines.append(f"{text} — {link} ^{it['ref']}")
+        if it["note"] and not is_echo(it["note"], it.get("text", "")) \
+                and not is_echo(it["note"], it.get("latex", "")):
+            lines.append("")
+            for n in it["note"].splitlines():
+                lines.append(f"> {n}")
+        lines += ["", "---"]
+    lines.append(END)
+    return "\n".join(lines) + "\n"
+
+
+def note_path(pdf: Path) -> Path:
+    try:
+        rel = pdf.resolve().relative_to(LIBRARY.resolve())
+    except ValueError:
+        rel = Path(pdf.name)
+    return NOTES / rel.with_suffix(".md")
+
+
+def update_note(pdf: Path):
+    pdf = pdf.resolve()
+    note = note_path(pdf)
+    img_dir = IMAGES / note.relative_to(NOTES).with_suffix("")
+    try:
+        items = extract(pdf, img_dir)
+    except Exception as e:  # half-written file, not a PDF, ...
+        log(f"skip {pdf}: {e}")
+        return
+    # drop images of rectangles that were deleted or resized
+    if img_dir.is_dir():
+        keep = {it["image"] for it in items if it["kind"] == "area" and it["image"]}
+        for f in img_dir.glob("*.png"):
+            if f not in keep:
+                f.unlink()
+        if not any(img_dir.iterdir()):
+            img_dir.rmdir()
+    if not items and not note.exists():
+        return  # don't create notes for PDFs that have no highlights
+    block = render_block(pdf, items)
+    if note.exists():
+        old = note.read_text()
+        if BEGIN in old and END in old:
+            head, rest = old.split(BEGIN, 1)
+            tail = rest.split(END, 1)[1].lstrip("\n")
+            new = head + block + tail
+        else:
+            new = old.rstrip("\n") + "\n\n" + block
+    else:
+        new = (
+            "---\n"
+            f"source: \"[[{pdf.name}]]\"\n"
+            "tags: [okular-highlights]\n"
+            "---\n"
+            f"# {pdf.stem}\n\n"
+            f"[Open in Okular]({page_link(pdf, 1)})\n\n"
+            + block
+        )
+    if note.exists() and note.read_text() == new:
+        return
+    note.parent.mkdir(parents=True, exist_ok=True)
+    tmp = note.with_suffix(".md.tmp")
+    tmp.write_text(new)
+    os.replace(tmp, note)
+    log(f"updated {note} ({len(items)} annotations)")
+
+
+def watch():
+    cmd = ["inotifywait", "-m", "-r", "-q", "-e", "close_write", "-e", "moved_to",
+           "--format", "%w%f", str(LIBRARY)]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1)
+    log(f"watching {LIBRARY}")
+    pending = {}  # path -> time of last event
+    while True:
+        timeout = max(0.0, min(pending.values()) + DEBOUNCE - time.time()) if pending else None
+        ready, _, _ = select.select([proc.stdout], [], [], timeout)
+        if ready:
+            line = proc.stdout.readline()
+            if not line:
+                raise SystemExit(f"inotifywait exited ({proc.wait()})")
+            path = line.rstrip("\n")
+            if path.lower().endswith(".pdf"):
+                pending[path] = time.time()
+        now = time.time()
+        for path, t in list(pending.items()):
+            if now - t >= DEBOUNCE:
+                del pending[path]
+                if os.path.exists(path):
+                    update_note(Path(path))
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "extract":
+        for p in argv[1:]:
+            update_note(Path(p))
+    elif argv == ["scan"]:
+        for p in sorted(LIBRARY.rglob("*.pdf")):
+            update_note(p)
+    elif argv == ["watch"]:
+        watch()
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

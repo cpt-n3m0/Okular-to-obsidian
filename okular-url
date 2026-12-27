@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Handler for okular:///<file name or absolute path>?page=N links.
+
+A bare file name is looked up in the vault's Library folder.
+"""
+import glob
+import os
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+LIBRARY = Path.home() / "Enoch" / "Library"
+
+u = urlsplit(sys.argv[1])
+target = unquote(u.netloc + u.path)
+path = Path(target)
+if not path.is_file():
+    name = path.name
+    path = next(LIBRARY.rglob(glob.escape(name)), None) or next(
+        (p for p in LIBRARY.rglob("*.pdf") if p.name.lower() == name.lower()), None)
+    if path is None:
+        subprocess = __import__("subprocess")
+        subprocess.run(["notify-send", "Okular link", f"Not found in Library: {name}"])
+        sys.exit(1)
+
+page = parse_qs(u.query).get("page", ["1"])[0]
+args = ["okular", "--page", page, str(path)] if page.isdigit() else ["okular", str(path)]
+if os.environ.get("OKULAR_URL_DRYRUN"):
+    print(args)
+    sys.exit(0)
+os.execvp("okular", args)
